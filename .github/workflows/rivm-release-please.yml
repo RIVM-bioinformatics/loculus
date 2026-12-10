@@ -1,0 +1,34 @@
+# RIVM fork only: versions the Helm chart in kubernetes/loculus with release-please.
+# Tags are loculus-chart-vX.Y.Z so they never clash with upstream loculus-project v* tags.
+# The tag triggers the Azure DevOps pipeline cicd/azure-loculus-chart-release.yml, which
+# packages the chart and pushes it (signed) to oci://cr.lsp-dev.rivm.nl/lsp/charts/loculus.
+name: rivm-release-please
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: rivm-release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    # Never run in upstream or other forks.
+    if: github.repository == 'RIVM-bioinformatics/loculus'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      - name: Summary
+        if: ${{ steps.release.outputs['kubernetes/loculus--release_created'] }}
+        run: echo "Released ${{ steps.release.outputs['kubernetes/loculus--tag_name'] }}" >> "$GITHUB_STEP_SUMMARY"

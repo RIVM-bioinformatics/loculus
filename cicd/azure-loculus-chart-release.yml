@@ -1,0 +1,100 @@
+# RIVM fork only: packages kubernetes/loculus and pushes it as a signed OCI chart to Harbor
+# (oci://cr.lsp-dev.rivm.nl/lsp/charts/loculus). Runs on the loculus-chart-vX.Y.Z tags that
+# .github/workflows/rivm-release-please.yml creates. GitHub-hosted runners cannot reach the
+# internal registry, so this runs on the self-hosted pool.
+trigger:
+  branches:
+    exclude:
+      - "*"
+  tags:
+    include:
+      - loculus-chart-v*
+
+pr: none
+
+pool: ivo-buildagent-agt-prd-mdp
+
+variables:
+  CHART_DIR: kubernetes/loculus
+  HARBOR: cr.lsp-dev.rivm.nl
+  HARBOR_PROJECT: lsp
+  KEYVAULT_NAME: ids-lsp-dev-weu-kv-001
+  CERT_NAME: rivm-lsp-code-signing
+  HELM_VERSION: v3.16.4
+
+steps:
+  - checkout: self
+    fetchDepth: 1
+
+  - task: AzureCLI@2
+    displayName: "Package, push and sign loculus chart"
+    inputs:
+      azureSubscription: rivm-az-cib-lsp-dev-nprd-service-connection
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+
+        TAG="${BUILD_SOURCEBRANCH#refs/tags/}"
+        VERSION="${TAG#loculus-chart-v}"
+        if [ "${TAG}" = "${BUILD_SOURCEBRANCH}" ] || [ -z "${VERSION}" ]; then
+          echo "##vso[task.logissue type=error]Not a loculus-chart-v* tag: ${BUILD_SOURCEBRANCH}"
+          exit 1
+        fi
+
+        if ! command -v helm >/dev/null 2>&1; then
+          echo "Installing helm ${HELM_VERSION}"
+          BIN_DIR="$(Agent.TempDirectory)/helm-bin"
+          mkdir -p "${BIN_DIR}"
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+            | tar -xz -C "${BIN_DIR}" --strip-components=1 linux-amd64/helm
+          export PATH="${BIN_DIR}:${PATH}"
+        fi
+        helm version
+        command -v notation >/dev/null 2>&1 || {
+          echo "##vso[task.logissue type=error]notation (with the azure-kv plugin) is not installed on this agent"
+          exit 1
+        }
+
+        CHART_VERSION="$(awk '/^version:/ {print $2; exit}' "${CHART_DIR}/Chart.yaml")"
+        if [ "${CHART_VERSION}" != "${VERSION}" ]; then
+          echo "##vso[task.logissue type=error]Chart.yaml version ${CHART_VERSION} does not match tag ${TAG}"
+          exit 1
+        fi
+
+        if grep -q '^dependencies:' "${CHART_DIR}/Chart.yaml"; then
+          helm dependency build "${CHART_DIR}"
+        fi
+
+        helm lint "${CHART_DIR}"
+        OUT_DIR="$(Agent.TempDirectory)/chart"
+        rm -rf "${OUT_DIR}" && mkdir -p "${OUT_DIR}"
+        helm package "${CHART_DIR}" --destination "${OUT_DIR}"
+        TGZ="${OUT_DIR}/loculus-${VERSION}.tgz"
+        test -f "${TGZ}"
+
+        export HELM_REGISTRY_CONFIG="$(Agent.TempDirectory)/helm-registry.json"
+        trap 'helm registry logout "${HARBOR}" >/dev/null 2>&1 || true; rm -f "${HELM_REGISTRY_CONFIG}"' EXIT
+
+        az keyvault secret show --vault-name "${KEYVAULT_NAME}" -n harbor-robot-lsp-push-secret --query value -o tsv \
+          | helm registry login "${HARBOR}" --username 'robot$lsp+push' --password-stdin
+
+        PUSH_OUT="$(helm push "${TGZ}" "oci://${HARBOR}/${HARBOR_PROJECT}/charts" 2>&1)"
+        echo "${PUSH_OUT}"
+        DIGEST="$(echo "${PUSH_OUT}" | awk '/^Digest:/ {print $2}')"
+        test -n "${DIGEST}"
+        CHART_REF="${HARBOR}/${HARBOR_PROJECT}/charts/loculus@${DIGEST}"
+
+        KEY_ID=$(az keyvault certificate show -n "${CERT_NAME}" --vault-name "${KEYVAULT_NAME}" --query 'kid' -o tsv)
+        test -n "${KEY_ID}"
+        # notation reads registry credentials from the docker credential store, so log in there too.
+        az keyvault secret show --vault-name "${KEYVAULT_NAME}" -n harbor-robot-lsp-push-secret --query value -o tsv \
+          | notation login "${HARBOR}" --username 'robot$lsp+push' --password-stdin
+        trap 'notation logout "${HARBOR}" >/dev/null 2>&1 || true; helm registry logout "${HARBOR}" >/dev/null 2>&1 || true; rm -f "${HELM_REGISTRY_CONFIG}"' EXIT
+
+        notation sign --signature-format cose \
+          --id "${KEY_ID}" --plugin azure-kv \
+          --plugin-config self_signed=true \
+          --plugin-config credential_type=azurecli \
+          "${CHART_REF}"
+        echo "Pushed and signed oci://${CHART_REF} (loculus ${VERSION})"
